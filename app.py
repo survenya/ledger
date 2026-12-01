@@ -1,10 +1,11 @@
 """
-Multi-Unit Hospitality: Daily Close & Demand Forecast  (pitch demo)
+Multi-Unit Hospitality: Reconciliation, Daily Close & Forecast  (demo)
 
 Run:  pip install -r requirements.txt && streamlit run app.py
 All data is synthetic and generated on the fly.
 """
-from datetime import datetime, timedelta
+from datetime import date, timedelta
+from html import escape
 
 import numpy as np
 import pandas as pd
@@ -12,7 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 st.set_page_config(
-    page_title="Daily Close & Demand Forecast",
+    page_title="Reconciliation & Daily Close Demo",
     page_icon="◆",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -26,6 +27,8 @@ TEAL, BLUE, AMBER, ROSE, GREEN = "#2DD4BF", "#60A5FA", "#FBBF24", "#FB7185", "#3
 SUSPENSE = "9999 - Suspense (Unmapped)"
 CARD_FEE_RATE = 0.024
 PRIME_TARGET = 62.0
+# Fixed sample date, so the figures match the website and do not change from day to day.
+DEMO_DATE = date(2026, 11, 27)
 
 CSS = """
 <style>
@@ -149,7 +152,7 @@ CATEGORIES = {
 @st.cache_data
 def generate_data():
     rng = np.random.default_rng(42)
-    end_date = datetime.today().date() - timedelta(days=1)
+    end_date = DEMO_DATE
     dates = [end_date - timedelta(days=i) for i in range(59, -1, -1)]
     ops_rows, sales_rows = [], []
     for d in dates:
@@ -162,7 +165,7 @@ def generate_data():
             gross_target = covers * loc["check"]
             labor_pct = rng.uniform(0.26, 0.33) if loc["segment"] == "F&B" else rng.uniform(0.14, 0.19)
             cogs_pct = rng.uniform(0.27, 0.32) if loc["segment"] == "F&B" else rng.uniform(0.38, 0.46)
-            # Intentional anomalies on the latest day so the audit story is visible.
+            # Intentional anomalies on the latest day so the exception workflow is visible.
             if d == end_date and loc["location"] == "Harbor Steakhouse":
                 variance = -215.50
             elif d == end_date and loc["location"] == "Market Burger Bar":
@@ -204,6 +207,18 @@ def active_rules(rules: pd.DataFrame) -> pd.DataFrame:
     r = r[r["active"].fillna(False).astype(bool) & r["gl_account"].notna() & r["pos_category"].notna()]
     r = r[r["gl_account"].astype(str).str.strip() != ""]
     return r.drop_duplicates("pos_category").set_index("pos_category")
+
+
+def rule_problems(rules: pd.DataFrame) -> list:
+    """Problems among active rules that must block posting."""
+    r = rules[rules["active"].fillna(False).astype(bool)]
+    problems = []
+    dupes = sorted(r.loc[r["pos_category"].notna() & r["pos_category"].duplicated(keep=False), "pos_category"].unique())
+    if dupes:
+        problems.append(f"more than one active rule for {', '.join(dupes)}")
+    if r["tax_rate"].isna().any():
+        problems.append("an active rule has no tax rate")
+    return problems
 
 
 def build_journal(sales_day: pd.DataFrame, ops_day: pd.DataFrame, rules: pd.DataFrame):
@@ -248,17 +263,17 @@ def build_journal(sales_day: pd.DataFrame, ops_day: pd.DataFrame, rules: pd.Data
 
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
-    st.markdown("### ◆ Daily Close Studio")
+    st.markdown("### ◆ LedgerData Demo")
     st.caption("Synthetic demo data · 5 units · 60 days")
     all_locs = list(ops_all["location"].unique())
     selected = st.multiselect("Locations", options=all_locs, default=all_locs)
     threshold = st.slider("Over/short tolerance ($)", 10, 200, 50, 5,
                           help="Variances above this are routed to the exception queue.")
     gl_target = st.selectbox("Target ledger", ["QuickBooks Online", "Business Central", "Zoho Books"],
-                             help="Where the approved journal is posted in production.")
+                             help="Example target. This demo does not connect to or post into any ledger.")
     st.divider()
     st.caption("Every number on screen is computed from the synthetic POS feed and the mapping rules, "
-               "so editing a rule changes the journal live.")
+               "so applying a rule change rebuilds the journal.")
 
 if not selected:
     st.warning("Select at least one location in the sidebar.")
@@ -286,37 +301,25 @@ for _, row in ops_day.iterrows():
     cash_exp_loc[row["location"]] = round((row["gross_sales"] + tax) * row["cash_pct"], 2)
 exc_base = ops_day[ops_day["variance"].abs() > threshold][["location", "variance"]].copy()
 n_exc = len(exc_base)
+problems = rule_problems(st.session_state.gl_rules)
 
 # ------------------------------------------------------------------ hero
 n_loc = len(selected)
 n_cat = sales_day["pos_category"].nunique()
 mapped_n = n_cat - len(unmapped)
-posted = st.session_state.get("posted_key") == f"{latest}|{'|'.join(sorted(selected))}"
+post_key = f"{latest}|{'|'.join(sorted(selected))}|{gl_target}|{journal.to_csv(index=False)}"
 
 
 def step(n, title, sub, tone):
     return f'<div class="step {tone}"><div class="n">{n}</div><div class="t">{title}</div><div class="s">{sub}</div></div>'
 
 
-pipe = "".join([
-    step("01", "Ingest", f"{n_loc}/{n_loc} POS feeds received", "ok"),
-    step("02", "Validate", "Totals foot to tenders" if balanced else "Journal out of balance", "ok" if balanced else "bad"),
-    step("03", "Map to GL", f"{mapped_n}/{n_cat} categories mapped" if not unmapped else f"{len(unmapped)} to suspense", "ok" if not unmapped else "bad"),
-    step("04", "Reconcile", f"{n_exc} exception{'s' if n_exc != 1 else ''} to review" if n_exc else "No exceptions", "warn" if n_exc else "ok"),
-    step("05", "Post", f"Posted to {gl_target}" if posted else f"Ready for {gl_target}", "ok" if posted else "warn"),
-])
-st.markdown(
-    f'<div class="hero"><div class="eyebrow">Multi-unit hospitality &amp; retail</div>'
-    f'<h1>Daily close &amp; demand forecast<span class="badge">DEMO · SYNTHETIC DATA</span></h1>'
-    f'<p>POS sales flow to the general ledger without re-keying. Cash and card variances are flagged the morning after, '
-    f'F&amp;B and retail close on one process, and the next seven days of covers and labor are forecast.</p>'
-    f'<div class="pipe">{pipe}</div></div>',
-    unsafe_allow_html=True,
-)
+header_slot = st.empty()  # filled at the end, once exception resolutions are known
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "Morning flash", "Over / short audit", "GL mapping & journal",
-    "Close checklist", "7-day forecast", "Impact",
+# Reconciliation comes first; the variable names keep each block's identity.
+tab2, tab3, tab4, tab1, tab5, tab6 = st.tabs([
+    "Cash reconciliation", "GL mapping & journal", "Close checklist",
+    "Daily summary", "7-day forecast", "Savings estimate",
 ])
 
 # ================================================================== TAB 1
@@ -371,7 +374,7 @@ with tab1:
         fig.update_xaxes(range=[0, max(75, loc["prime"].max() + 8)], ticksuffix="%")
         show(style_fig(fig, 320))
 
-    section("Automated insights", "Generated from the day's data and the rules, with no manual review needed to produce them")
+    section("Automated insights", "Generated from the day's data using fixed rules")
     ins = []
     ins.append(("good" if sales_chg >= 0 else "warn",
                 f"Sales were <b>{usd(day_sales)}</b>, {abs(sales_chg):.1f}% {'above' if sales_chg >= 0 else 'below'} last {wd}."))
@@ -405,7 +408,7 @@ with tab1:
             "gross_sales": st.column_config.NumberColumn("Gross sales", format="$%.0f"),
             "prime_pct": st.column_config.ProgressColumn("Prime cost %", min_value=0, max_value=100, format="%.1f%%"),
             "variance": st.column_config.NumberColumn("Over / short", format="$%.2f"),
-            "status": "Audit",
+            "status": "Status",
         },
     )
 
@@ -430,19 +433,19 @@ with tab2:
     else:
         def likely(v: float) -> str:
             if abs(v) >= 150:
-                return "Possible missed cash drop or count error"
+                return "Look for a missed cash drop or count error"
             return "Check voids, refunds and tip payouts"
         exc = exc_base.copy()
         exc["Expected cash"] = exc["location"].map(cash_exp_loc)
         exc["Actual deposit"] = (exc["Expected cash"] + exc["variance"]).round(2)
-        exc["Likely cause"] = exc["variance"].map(likely)
+        exc["Suggested check"] = exc["variance"].map(likely)
         exc["Resolution"] = "Pending"
         exc = exc.rename(columns={"location": "Location", "variance": "Variance"})
-        exc = exc[["Location", "Expected cash", "Actual deposit", "Variance", "Likely cause", "Resolution"]]
+        exc = exc[["Location", "Expected cash", "Actual deposit", "Variance", "Suggested check", "Resolution"]]
         edited = st.data_editor(
             exc, hide_index=True, width="stretch",
             key=f"exc_{latest}_{threshold}_{'|'.join(sorted(selected))}",
-            disabled=["Location", "Expected cash", "Actual deposit", "Variance", "Likely cause"],
+            disabled=["Location", "Expected cash", "Actual deposit", "Variance", "Suggested check"],
             column_config={
                 "Expected cash": st.column_config.NumberColumn(format="$%.2f"),
                 "Actual deposit": st.column_config.NumberColumn(format="$%.2f"),
@@ -468,7 +471,7 @@ with tab2:
 # ================================================================== TAB 3
 with tab3:
     section("Self-service mapping rules",
-            "Finance edits accounts and tax rates here. The journal below rebuilds instantly, with no ticket to IT.")
+            "Finance edits accounts and tax rates here. Press Apply rules to rebuild the journal below.")
     edited_rules = st.data_editor(
         st.session_state.gl_rules, num_rows="dynamic", width="stretch", hide_index=True, key="rule_editor",
         column_config={
@@ -505,23 +508,27 @@ with tab3:
         },
     )
 
-    can_post = balanced and not unmapped and pending_exc == 0
-    key = f"{latest}|{'|'.join(sorted(selected))}"
+    if problems:
+        st.markdown(f'<div class="ins bad">Fix the mapping rules: {escape("; ".join(problems))}.</div>', unsafe_allow_html=True)
+    can_post = balanced and not unmapped and not problems and pending_exc == 0
+    posted = can_post and st.session_state.get("posted_key") == post_key
     p1, p2, p3 = st.columns([1.4, 1.2, 4])
-    if p1.button(f"Approve & post to {gl_target}", type="primary", disabled=not can_post or posted):
-        st.session_state.posted_key = key
+    if p1.button("Approve & simulate posting", type="primary", disabled=not can_post or posted):
+        st.session_state.posted_key = post_key
         st.session_state.posted_ref = f"JE-{latest:%Y%m%d}-POS-SUMMARY"
-        st.toast(f"Posted {st.session_state.posted_ref} to {gl_target}", icon="✅")
+        st.toast(f"Simulated posting of {st.session_state.posted_ref}", icon="✅")
         st.rerun()
     p2.download_button("Download CSV", journal.to_csv(index=False), file_name=f"journal_{latest}.csv", mime="text/csv")
     if posted:
-        p3.markdown(f'<span class="pill ok">Posted · {st.session_state.get("posted_ref")}</span>', unsafe_allow_html=True)
+        p3.markdown(f'<span class="pill ok">Simulated · {st.session_state.get("posted_ref")} (nothing sent to {gl_target})</span>', unsafe_allow_html=True)
     elif not can_post:
         why = []
         if unmapped:
             why.append("unmapped categories")
         if not balanced:
             why.append("journal out of balance")
+        if problems:
+            why.append("invalid mapping rules")
         if pending_exc:
             why.append(f"{pending_exc} open cash exception{'s' if pending_exc != 1 else ''}")
         p3.markdown(f'<span class="pill warn">Blocked: {", ".join(why)}</span>', unsafe_allow_html=True)
@@ -531,38 +538,38 @@ with tab4:
     total_tax = float(journal.loc[journal["GL Account"].str.startswith("2150"), "Credit"].sum())
     items = [
         ("ok", "POS data received", f"{n_loc} of {n_loc} units reported for {latest:%a %b %d}"),
-        ("ok" if balanced else "bad", "Totals validated", "Sales foot to tenders; journal balances" if balanced else "Journal is out of balance"),
+        ("ok" if balanced else "bad", "Journal balance", "Debits equal credits" if balanced else "Journal is out of balance"),
         ("ok" if not unmapped else "bad", "GL mapping coverage",
          f"{mapped_n} of {n_cat} categories mapped" if not unmapped else f"{len(unmapped)} category(ies) in suspense"),
         ("ok" if pending_exc == 0 else "warn", "Cash over / short reviewed",
          "No open exceptions" if pending_exc == 0 else f"{pending_exc} exception(s) awaiting resolution"),
-        ("ok", "Card settlement matched (simulated)", "Processor batches tie to POS card tenders within tolerance"),
-        ("ok", "Sales tax tie-out", f"{usd(total_tax, 2)} accrued to Sales Tax Payable"),
-        ("ok" if posted else ("todo" if (balanced and not unmapped and pending_exc == 0) else "todo"),
-         f"Journal posted to {gl_target}",
-         f"Posted as {st.session_state.get('posted_ref')}" if posted else "Ready once the steps above are clear"),
+        ("todo", "Card settlement matching", "Not included in this demo (needs processor data)"),
+        ("ok" if not (unmapped or problems) else "warn", "Sales tax calculated", f"{usd(total_tax, 2)} calculated from the mapping rules"),
+        ("ok" if posted else "todo", "Journal posting (simulated)",
+         f"Simulated as {st.session_state.get('posted_ref')}" if posted else "Available once exceptions and rules are clear"),
     ]
     done = sum(1 for s_, *_ in items if s_ == "ok")
-    section("Close checklist", f"{latest:%A, %b %d} · {done} of {len(items)} steps complete")
-    st.progress(done / len(items))
+    in_scope = len(items) - 1  # card settlement is outside the demo
+    section("Close checklist", f"{latest:%A, %b %d} · {done} of {in_scope} demo steps complete")
+    st.progress(done / in_scope)
     icons = {"ok": "✓", "warn": "!", "bad": "✕", "todo": "·"}
     for s_, title, detail in items:
         st.markdown(
             f'<div class="chk"><div class="i {s_}">{icons[s_]}</div><div class="b"><div class="t">{title}</div>'
             f'<div class="d">{detail}</div></div></div>', unsafe_allow_html=True)
-    if done == len(items):
-        st.markdown('<div class="ins good">Day closed. The audit trail links each ledger line to its POS source and rule version.</div>',
+    if done == in_scope:
+        st.markdown('<div class="ins good">Demo close complete. No data was sent to an accounting system.</div>',
                     unsafe_allow_html=True)
 
 # ================================================================== TAB 5
 with tab5:
-    section("7-day cover and staffing forecast", "Same-weekday baseline, with weather and event effects learned from history")
+    section("7-day cover and staffing forecast", "Same-weekday average. Rain effect comes from the sample history; event uplift is a fixed assumption")
     f1, f2, f3 = st.columns([1.4, 1.2, 1])
     target = f1.selectbox("Location", options=selected)
     weekend_weather = f2.radio("Weekend weather", ["Clear / mild", "Heavy rain / storm"], horizontal=True)
-    event = f3.checkbox("Local event nearby (+15% Fri/Sat)", value=False)
+    event = f3.checkbox("Local event (assume +15% Fri/Sat)", value=False)
 
-    hist = ops[ops["location"] == target].copy()
+    hist = ops[ops["location"] == target].sort_values("date").copy()
     hist["dow"] = pd.to_datetime(hist["date"]).dt.dayofweek
     dow_clear = hist[hist["rain"] == "Clear"].groupby("dow")["covers"].mean()
     dow_clear = dow_clear.reindex(range(7)).fillna(hist["covers"].mean())
@@ -571,8 +578,22 @@ with tab5:
     avg_check = hist["gross_sales"].sum() / hist["covers"].sum()
     labor_pct = hist["labor_cost"].sum() / hist["gross_sales"].sum()
     cps = next(l["cps"] for l in LOCATIONS if l["location"] == target)
-    st.caption(f"Learned from 60 days: rain lowers traffic by {(1 - rain_factor) * 100:.0f}%. "
+    st.caption(f"From 60 days of sample data: rain lowers traffic by {(1 - rain_factor) * 100:.0f}%. "
                f"Average check {usd(avg_check, 2)}. Labor {labor_pct * 100:.1f}% of sales.")
+
+    # Back-test: predict each of the last 14 days using only the days before it.
+    errors = []
+    for i in range(len(hist) - 14, len(hist)):
+        past, actual = hist.iloc[:i], hist.iloc[i]
+        base = past[past["rain"] == "Clear"].groupby("dow")["covers"].mean()
+        wet = past[past["rain"] == "Rain"]
+        factor = (wet["covers"] / wet["dow"].map(base)).mean()
+        estimate = base.get(actual["dow"], past["covers"].mean())
+        if actual["rain"] == "Rain" and pd.notna(factor):
+            estimate *= factor
+        errors.append(abs(estimate - actual["covers"]) / actual["covers"])
+    st.caption(f"Back-test on the last 14 sample days: average error {np.mean(errors) * 100:.1f}% "
+               "(assumes the weather was known; synthetic data, so not evidence of real-world accuracy).")
 
     rows = []
     start = ops_all["date"].max() + timedelta(days=1)
@@ -621,13 +642,13 @@ with tab5:
 
 # ================================================================== TAB 6
 with tab6:
-    section("Impact calculator", "Illustrative assumptions. Replace them with the prospect's own numbers.")
+    section("Savings estimate", "Illustrative assumptions. Replace them with your own numbers.")
     a1, a2, a3, a4 = st.columns(4)
     sites = a1.slider("Units", 1, 60, 12)
     manual_min = a2.slider("Manual min / unit / day", 10, 120, 45, help="Pull reports, re-key sales, chase variances")
     auto_min = a3.slider("With automation", 2, 30, 8, help="Reviewing exceptions only")
     rate = a4.slider("Loaded cost / hour ($)", 15, 120, 38)
-    days = 365
+    days = st.slider("Operating days / year", 200, 365, 360)
     hrs_before = sites * manual_min / 60 * days
     hrs_after = sites * auto_min / 60 * days
     saved = max(hrs_before - hrs_after, 0)
@@ -635,17 +656,40 @@ with tab6:
     m1.markdown(kpi("Hours returned / year", f"{saved:,.0f}", f"{hrs_before:,.0f} before → {hrs_after:,.0f} after", "good"), unsafe_allow_html=True)
     m2.markdown(kpi("Labor value / year", usd(saved * rate), f"at {usd(rate)}/hr loaded", "good"), unsafe_allow_html=True)
     m3.markdown(kpi("FTE equivalent", f"{saved / 1800:.1f}", "at 1,800 productive hrs/yr"), unsafe_allow_html=True)
-    m4.markdown(kpi("Variance visibility", "Next morning", "instead of at month-end review"), unsafe_allow_html=True)
+    m4.markdown(kpi("Review timing goal", "Next morning", "depends on when source data arrives"), unsafe_allow_html=True)
 
-    section("How it connects in production")
+    section("How a production version could work")
     c1, c2, c3 = st.columns(3)
     c1.markdown('<div class="card2"><div class="t">1 · Ingest &amp; validate</div><div class="d">POS, payment processor, '
-                'bank and PMS feeds land in a staging layer. Duplicate, missing-day and footing checks run before anything touches the ledger.</div></div>',
+                'bank and PMS data load into a staging layer, with duplicate, missing-day and total checks before anything reaches the ledger.</div></div>',
                 unsafe_allow_html=True)
     c2.markdown('<div class="card2"><div class="t">2 · Rules as data</div><div class="d">Account mapping, tax rates and '
-                'tolerances live in a table the finance team owns, with effective dates, approvals and a change log.</div></div>',
+                'tolerances sit in a table the finance team controls, with effective dates, approvals and a change log.</div></div>',
                 unsafe_allow_html=True)
     c3.markdown(f'<div class="card2"><div class="t">3 · Approve &amp; post</div><div class="d">Clean days post automatically; '
-                f'exceptions wait for an approver. Journals go to {gl_target} by API with an idempotency key, '
-                f'and every line traces back to its source.</div></div>', unsafe_allow_html=True)
-    st.caption("Demo note: figures above are illustrative. Card settlement matching is simulated in this prototype.")
+                f'exceptions wait for an approver. Journals would go to {gl_target} by API or file import, depending on '
+                f'what it supports, with protection against double posting.</div></div>', unsafe_allow_html=True)
+    st.caption("Figures are illustrative. This demo does not include live connections or card settlement matching.")
+
+# ================================================================== HEADER
+def step(n, title, sub, tone):
+    return f'<div class="step {tone}"><div class="n">{n}</div><div class="t">{title}</div><div class="s">{sub}</div></div>'
+
+
+pipe = "".join([
+    step("01", "Load", f"{n_loc} of {n_loc} sample feeds", "ok"),
+    step("02", "Reconcile", f"{pending_exc} open exception{'s' if pending_exc != 1 else ''}" if pending_exc else "No open exceptions",
+         "warn" if pending_exc else "ok"),
+    step("03", "Map to GL", "Check mapping rules" if problems else (f"{len(unmapped)} in suspense" if unmapped else f"{mapped_n}/{n_cat} categories mapped"),
+         "bad" if (unmapped or problems) else "ok"),
+    step("04", "Journal", "Balanced" if balanced else "Out of balance", "ok" if balanced else "bad"),
+    step("05", "Post", "Simulated" if posted else ("Ready to simulate" if can_post else "Blocked"), "ok" if posted else "warn"),
+])
+header_slot.markdown(
+    f'<div class="hero"><div class="eyebrow">Multi-unit hospitality &amp; retail</div>'
+    f'<h1>Reconciliation &amp; daily close<span class="badge">DEMO · SYNTHETIC DATA</span></h1>'
+    f'<p>See cash mismatches, map POS sales to ledger accounts and review a daily journal. '
+    f'Then use the same sample data to plan the next seven days.</p>'
+    f'<div class="pipe">{pipe}</div></div>',
+    unsafe_allow_html=True,
+)
